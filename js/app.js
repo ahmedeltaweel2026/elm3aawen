@@ -1,6 +1,9 @@
 // js/app.js — المحرك الديناميكي الشامل لمنصة «المُـعَـاوِن» (متطابق 100% مع index.html + سلسلة المستشار شادي حامد التفاعلية)
-import { writeBatch, getDoc, setDoc, onSnapshot, collection, addDoc, getDocs, deleteDoc, doc, updateDoc } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-firestore.js";
-import { SHARD_REFS, hashPin, cleanLegalString, JUDICIAL_RANK_BADGES, firestoreDB, auth, signInWithEmailAndPassword, signOut, createAdminAuthAccount, sendPasswordResetEmail, BOOTSTRAP_ADMIN_UID } from "./firebase-service.js";
+import { SHARD_IDS, hashPin, cleanLegalString, JUDICIAL_RANK_BADGES, supabase, createAdminAuthAccount, BOOTSTRAP_ADMIN_EMAIL } from "./supabase-service.js";
+
+let authUser = null;
+supabase.auth.getSession().then(({ data }) => { authUser = data.session?.user || null; });
+supabase.auth.onAuthStateChange((_e, session) => { authUser = session?.user || null; });
 
 // ==========================================
 // 1. البيانات المرجعية المدمجة (ضمان الاستقلالية وعدم التوقف أبداً)
@@ -425,21 +428,21 @@ async function persistState(action = null, section = null, details = null) {
     syncCategoriesFromExistingItems();
     localStorage.setItem("moawen_v12_backup", JSON.stringify(db));
     refreshAllUI();
-    if (!auth.currentUser) return; // الكتابة السحابية للمدير المسجل فقط
+    if (!authUser) return; // الكتابة السحابية للمدير المسجل فقط
     try {
-        const batch = writeBatch(firestoreDB);
-        Object.keys(SHARD_REFS).forEach(k => { batch.set(SHARD_REFS[k], buildShardPayload(k)); });
-        await batch.commit();
+        const rows = Object.keys(SHARD_IDS).map(k => ({ id: SHARD_IDS[k], data: buildShardPayload(k), updated_at: new Date().toISOString() }));
+        const { error } = await supabase.from("platform_data").upsert(rows);
+        if (error) throw error;
     } catch (e) { console.error("Persist error:", e); alert("تعذر الحفظ في السحابة، تحقق من تسجيل دخول المدير."); }
 }
 
 async function sendPresenceHeartbeat() {
-    if (!currentUser || !isCloudLoaded || !auth.currentUser) return;
+    if (!currentUser || !isCloudLoaded || !authUser) return;
     const now = Date.now();
     currentUser.lastSeen = now;
     const idx = db.members.findIndex(m => m.id === currentUser.id);
     if (idx >= 0) db.members[idx].lastSeen = now;
-    try { await setDoc(SHARD_REFS.members, { members: db.members, vipTokens: db.vipTokens }); } catch (e) {}
+    try { await supabase.from("platform_data").upsert({ id: SHARD_IDS.members, data: { members: db.members, vipTokens: db.vipTokens }, updated_at: new Date().toISOString() }); } catch (e) {}
 }
 setInterval(sendPresenceHeartbeat, 60000);
 
@@ -458,24 +461,25 @@ async function initCloudSync() {
     }
 
     try {
-        const keys = Object.keys(SHARD_REFS);
-        const snaps = await Promise.allSettled(keys.map(k => getDoc(SHARD_REFS[k])));
-        snaps.forEach((r, idx) => { if (r.status === 'fulfilled' && r.value.exists()) applyShardData(keys[idx], r.value.data()); });
+        const { data: rows, error } = await supabase.from("platform_data").select("id,data");
+        if (error) throw error;
+        const idToKey = Object.fromEntries(Object.entries(SHARD_IDS).map(([k, v]) => [v, k]));
+        (rows || []).forEach(r => { const k = idToKey[r.id]; if (k) applyShardData(k, r.data); });
         isCloudLoaded = true;
         localStorage.setItem("moawen_v12_backup", JSON.stringify(db));
 
-        keys.forEach(k => {
-            onSnapshot(SHARD_REFS[k], (docSnap) => {
-                if (docSnap.exists()) {
-                    applyShardData(k, docSnap.data());
-                    if (k === 'members' && currentUser) {
-                        const me = db.members.find(m => m.id === currentUser.id);
-                        if (!me || me.status === 'blocked') logoutUser(); else currentUser = me;
-                    }
-                    refreshAllUI();
+        supabase.channel("platform_data_changes")
+            .on("postgres_changes", { event: "*", schema: "public", table: "platform_data" }, (payload) => {
+                const k = idToKey[payload.new?.id];
+                if (!k || !payload.new?.data) return;
+                applyShardData(k, payload.new.data);
+                if (k === 'members' && currentUser) {
+                    const me = db.members.find(m => m.id === currentUser.id);
+                    if (me && me.status === 'blocked') logoutUser();
                 }
-            });
-        });
+                refreshAllUI();
+            })
+            .subscribe();
         checkSavedSession();
         refreshAllUI();
         sendPresenceHeartbeat();
@@ -510,7 +514,7 @@ window.applyCloudPatch = async function() {
     try {
         const patch = JSON.parse(raw);
         const shard = patch.targetShard || "config";
-        if (!SHARD_REFS[shard]) return alert("الشريحة المستهدفة غير صحيحة!");
+        if (!SHARD_IDS[shard]) return alert("الشريحة المستهدفة غير صحيحة!");
 
         ['libCategories', 'compassCategories', 'defCategories', 'formCategories', 'sectors'].forEach(catKey => {
             if (Array.isArray(patch[catKey])) {
@@ -1229,18 +1233,28 @@ window.submitMemberLogin = async function() {
     if (!u || !p) return alert("أدخل اسم المستخدم وكلمة المرور.");
     if (u.includes('@')) {
         try {
-            const cred = await signInWithEmailAndPassword(auth, u, p);
-            const isBootstrap = cred.user.uid === BOOTSTRAP_ADMIN_UID;
+            let { data: cred, error: loginErr } = await supabase.auth.signInWithPassword({ email: u, password: p });
+            if (loginErr && u.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
+                // أول دخول للمدير الأعلى: إنشاء حسابه ثم الدخول
+                const su = await supabase.auth.signUp({ email: u, password: p });
+                if (!su.error && su.data.user) {
+                    const si = await supabase.auth.signInWithPassword({ email: u, password: p });
+                    cred = si.data; loginErr = si.error;
+                }
+            }
+            if (loginErr) throw loginErr;
+            authUser = cred.user;
+            const isBootstrap = (cred.user.email || "").toLowerCase() === BOOTSTRAP_ADMIN_EMAIL;
             let adminDoc = null;
             if (!isBootstrap) {
-                const snap = await getDoc(doc(firestoreDB, "admins", cred.user.uid));
-                if (!snap.exists()) { await signOut(auth); return alert("هذا الحساب ليس له صلاحية إدارة."); }
-                adminDoc = snap.data();
+                const { data: row } = await supabase.from("admins").select("*").eq("uid", cred.user.id).maybeSingle();
+                if (!row) { await supabase.auth.signOut(); authUser = null; return alert("هذا الحساب ليس له صلاحية إدارة."); }
+                adminDoc = row;
             }
             await initCloudSync();
             let admin = isBootstrap
                 ? (db.members.find(m => m.role === 'super_admin') || { id: "super_admin", name: "المستشار أحمد الطويل", title: "معاون نيابة إدارية", workplace: "نيابة ملوي", username: "admin", role: "super_admin", status: "approved", perms: { add: true, edit: true, delete: true, approve: true, manageUsers: true } })
-                : { id: "admin_" + cred.user.uid, name: adminDoc.name || u, title: adminDoc.title || "مدير", workplace: adminDoc.workplace || "", username: u, role: "moderator", status: "approved", perms: adminDoc.perms || { add: true, edit: true, delete: false, approve: true, manageUsers: false } };
+                : { id: "admin_" + cred.user.id, name: adminDoc.name || u, title: adminDoc.title || "مدير", workplace: adminDoc.workplace || "", username: u, role: "moderator", status: "approved", perms: adminDoc.perms || { add: true, edit: true, delete: false, approve: true, manageUsers: false } };
             currentUser = admin;
             sessionStorage.setItem("moawen_v12_uid", admin.id);
             toggleModal('memberAuthModal');
@@ -1283,10 +1297,11 @@ window.submitMemberRegister = async function() {
 
     const pinHash = await hashPin(pin);
     try {
-        await addDoc(collection(firestoreDB, "registration_requests"), {
-            name, title, workplace, phone: phone || "", username, pinHash,
-            inviteCodeUsed: isInstantApproved, status: "pending", createdAt: Date.now()
+        const { error } = await supabase.from("registration_requests").insert({
+            name, title, workplace, phone: phone || "", username, pin_hash: pinHash,
+            invite_code_used: isInstantApproved, status: "pending"
         });
+        if (error) throw error;
     } catch (e) {
         return alert("تعذر إرسال طلب الاعتماد، حاول مرة أخرى بعد قليل.");
     }
@@ -1294,16 +1309,15 @@ window.submitMemberRegister = async function() {
     alert("✅ تم إرسال طلب الاعتماد بنجاح! سيظهر لمدير المنصة للقبول أو الرفض.");
 };
 
-window.logoutUser = function() { currentUser = null; sessionStorage.removeItem("moawen_v12_uid"); signOut(auth).catch(() => {}); refreshAllUI(); };
+window.logoutUser = function() { currentUser = null; sessionStorage.removeItem("moawen_v12_uid"); supabase.auth.signOut().catch(() => {}); authUser = null; refreshAllUI(); };
 
 let pendingRequestsCache = [];
 window.loadRegistrationRequests = async function() {
-    if (!auth.currentUser) { pendingRequestsCache = []; return; }
+    if (!authUser) { pendingRequestsCache = []; return; }
     try {
-        const snap = await getDocs(collection(firestoreDB, "registration_requests"));
-        pendingRequestsCache = [];
-        snap.forEach(d => pendingRequestsCache.push({ reqId: d.id, ...d.data() }));
-        pendingRequestsCache.sort((x, y) => (x.createdAt || 0) - (y.createdAt || 0));
+        const { data, error } = await supabase.from("registration_requests").select("*").order("created_at", { ascending: true });
+        if (error) throw error;
+        pendingRequestsCache = (data || []).map(r => ({ reqId: r.id, name: r.name, title: r.title, workplace: r.workplace, phone: r.phone, username: r.username, pinHash: r.pin_hash, inviteCodeUsed: r.invite_code_used }));
     } catch (e) { pendingRequestsCache = []; }
 };
 window.approveRequest = async function(reqId) {
@@ -1312,25 +1326,25 @@ window.approveRequest = async function(reqId) {
     if (db.members.some(m => m.username.toLowerCase() === r.username.toLowerCase())) { alert("اسم المستخدم مسجل بالفعل."); return; }
     db.members.push({ id: "mem_" + Date.now(), name: r.name, title: r.title, workplace: r.workplace, phone: r.phone || "", username: r.username, pinHash: r.pinHash, role: "member", status: "approved", perms: { add: false, edit: false, delete: false, approve: false, manageUsers: false }, lastSeen: Date.now() });
     await persistState("قبول عضو جديد", "الأعضاء", r.name);
-    await deleteDoc(doc(firestoreDB, "registration_requests", reqId));
+    await supabase.from("registration_requests").delete().eq("id", reqId);
     await loadRegistrationRequests();
     renderMembersTable();
     alert("✅ تم قبول العضو: " + r.name);
 };
 window.rejectRequest = async function(reqId) {
     if (!confirm("رفض وحذف طلب التسجيل؟")) return;
-    await deleteDoc(doc(firestoreDB, "registration_requests", reqId));
+    await supabase.from("registration_requests").delete().eq("id", reqId);
     await loadRegistrationRequests();
     renderMembersTable();
 };
-window.isBootstrapAdmin = function() { return auth.currentUser && auth.currentUser.uid === BOOTSTRAP_ADMIN_UID; };
+window.isBootstrapAdmin = function() { return authUser && (authUser.email || "").toLowerCase() === BOOTSTRAP_ADMIN_EMAIL; };
 let adminsCache = [];
 window.loadAdmins = async function() {
-    if (!auth.currentUser) { adminsCache = []; return; }
+    if (!authUser) { adminsCache = []; return; }
     try {
-        const snap = await getDocs(collection(firestoreDB, "admins"));
-        adminsCache = [];
-        snap.forEach(d => adminsCache.push({ uid: d.id, ...d.data() }));
+        const { data, error } = await supabase.from("admins").select("*").order("added_at", { ascending: true });
+        if (error) throw error;
+        adminsCache = data || [];
     } catch (e) { adminsCache = []; }
 };
 window.renderAdminsSection = function() {
@@ -1375,15 +1389,15 @@ window.addAdminAccount = async function() {
     if (pass.length < 6) return alert("كلمة السر المؤقتة 6 حروف على الأقل.");
     try {
         const uid = await createAdminAuthAccount(email, pass);
-        await setDoc(doc(firestoreDB, "admins", uid), {
-            name, email, title: "مدير", workplace: "",
-            perms: { add: true, edit: true, delete: false, approve: true, manageUsers: false },
-            addedAt: Date.now()
+        const { error } = await supabase.from("admins").insert({
+            uid, name, email, title: "مدير", workplace: "",
+            perms: { add: true, edit: true, delete: false, approve: true, manageUsers: false }
         });
+        if (error) throw error;
         await loadAdmins(); renderAdminsSection();
         alert("✅ تمت إضافة الأدمن: " + name + "\nيدخل بإيميله وكلمة السر المؤقتة، ويقدر يغيرها من رابط تغيير كلمة السر.");
     } catch (e) {
-        alert("تعذر إنشاء حساب الأدمن: " + (e.code === 'auth/email-already-in-use' ? 'الإيميل مسجل بالفعل.' : e.message));
+        alert("تعذر إنشاء حساب الأدمن: " + (/already|registered/i.test(e.message || '') ? 'الإيميل مسجل بالفعل.' : e.message));
     }
 };
 window.toggleAdminPerm = async function(uid, key, val) {
@@ -1391,17 +1405,17 @@ window.toggleAdminPerm = async function(uid, key, val) {
     const ad = adminsCache.find(x => x.uid === uid);
     if (!ad) return;
     ad.perms = { ...(ad.perms || {}), [key]: val };
-    await updateDoc(doc(firestoreDB, "admins", uid), { perms: ad.perms });
+    await supabase.from("admins").update({ perms: ad.perms }).eq("uid", uid);
 };
 window.deleteAdminAccount = async function(uid, name) {
     if (!isBootstrapAdmin()) return;
     if (!confirm("حذف صلاحية الأدمن عن " + name + "؟ سيفقد الدخول للإدارة فوراً.")) return;
-    await deleteDoc(doc(firestoreDB, "admins", uid));
+    await supabase.from("admins").delete().eq("uid", uid);
     await loadAdmins(); renderAdminsSection();
     alert("تم حذف صلاحية الأدمن.");
 };
 window.resetAdminPassword = async function(email) {
-    try { await sendPasswordResetEmail(auth, email); alert("تم إرسال رابط تغيير كلمة السر إلى: " + email); }
+    try { const { error } = await supabase.auth.resetPasswordForEmail(email); if (error) throw error; alert("تم إرسال رابط تغيير كلمة السر إلى: " + email); }
     catch (e) { alert("تعذر الإرسال: " + e.message); }
 };
 window.renderMembersTable = function() {
