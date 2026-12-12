@@ -5,6 +5,11 @@ let authUser = null;
 supabase.auth.getSession().then(({ data }) => { authUser = data.session?.user || null; });
 supabase.auth.onAuthStateChange((_e, session) => { authUser = session?.user || null; });
 
+// تسجيل أخطاء الموقع ليصل تنبيه للمدير بدل اكتشافها متأخراً
+window.logSiteError = function(kind, message) {
+    try { supabase.from("site_errors").insert({ kind, message: String(message || "").slice(0, 500), page: location.href }).then(() => {}, () => {}); } catch (e) {}
+};
+
 // ==========================================
 // 1. البيانات المرجعية المدمجة (ضمان الاستقلالية وعدم التوقف أبداً)
 // ==========================================
@@ -433,7 +438,7 @@ async function persistState(action = null, section = null, details = null) {
         const rows = Object.keys(SHARD_IDS).map(k => ({ id: SHARD_IDS[k], data: buildShardPayload(k), updated_at: new Date().toISOString() }));
         const { error } = await supabase.from("platform_data").upsert(rows);
         if (error) throw error;
-    } catch (e) { console.error("Persist error:", e); alert("تعذر الحفظ في السحابة، تحقق من تسجيل دخول المدير."); }
+    } catch (e) { console.error("Persist error:", e); logSiteError("persist", e.message || e); alert("تعذر الحفظ في السحابة، تحقق من تسجيل دخول المدير."); }
 }
 
 async function sendPresenceHeartbeat() {
@@ -1265,6 +1270,13 @@ window.submitMemberLogin = async function() {
     }
     const inputHash = await hashPin(p);
     let f = db.members.find(m => m.username.toLowerCase() === u && m.pinHash === inputHash);
+    if (!f) {
+        // دخول العضو من جهاز جديد: التحقق من السحابة مباشرة
+        try {
+            const { data, error } = await supabase.rpc("verify_member_login", { p_username: u, p_pin_hash: inputHash });
+            if (!error && data) { f = data; if (!db.members.some(m => m.id === f.id)) db.members.push(f); }
+        } catch (e) { logSiteError("member_login", e.message || e); }
+    }
     if (!f) return alert("بيانات الدخول غير صحيحة!");
     if (f.status === 'pending') return alert("حسابك قيد المراجعة والاعتماد.");
     if (f.status === 'blocked') return alert("تم إيقاف الحساب.");
@@ -1286,6 +1298,10 @@ window.submitMemberRegister = async function() {
 
     if (!name || !title || !workplace || !username || !pin) return alert("يرجى ملء كافة الحقول الأساسية.");
     if (db.members.some(m => m.username.toLowerCase() === username)) return alert("اسم المستخدم مسجل مسبقاً.");
+    try {
+        const { data: taken } = await supabase.rpc("username_taken", { p_username: username });
+        if (taken) return alert("اسم المستخدم مسجل مسبقاً.");
+    } catch (e) { logSiteError("username_check", e.message || e); }
 
     const generalCode = (db.settings?.inviteCode || "VIP2026").trim().toUpperCase();
     let isInstantApproved = (inviteRaw === generalCode || inviteRaw === "VIP2026");
@@ -1303,6 +1319,7 @@ window.submitMemberRegister = async function() {
         });
         if (error) throw error;
     } catch (e) {
+        logSiteError("registration", e.message || e);
         return alert("تعذر إرسال طلب الاعتماد، حاول مرة أخرى بعد قليل.");
     }
     switchAuthTab('login');
