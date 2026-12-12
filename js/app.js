@@ -1682,7 +1682,7 @@ function updateHybridAndAuthUI() {
         rb.innerHTML = `${rankMeta.icon} ${currentUser.title || 'عضو نيابة'}`;
     }
 
-    document.getElementById('activeMallawiBadge')?.classList.toggle('hidden', !(currentUser.workplace && currentUser.workplace.includes("ملوي")));
+    document.getElementById('activeMallawiBadge')?.classList.toggle('hidden', currentUser.role !== 'super_admin');
     document.getElementById('openAdminBarBtn')?.classList.toggle('hidden', !(currentUser.role === 'super_admin' || currentUser.role === 'moderator'));
     document.querySelectorAll('.admin-add-btn').forEach(el => el.classList.toggle('hidden', !hasPerm('add')));
     document.querySelectorAll('.admin-del-btn').forEach(el => el.classList.toggle('hidden', !hasPerm('delete')));
